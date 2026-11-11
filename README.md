@@ -12,17 +12,19 @@ An interactive PySide6 + Matplotlib plotting tool for CSV, SMV, and CAN bus log 
 | Format           | Description                                                  |
 |------------------|--------------------------------------------------------------|
 | `.csv` / `.smv`  | Comma or semicolon delimited data (auto-detected)            |
-| `.mf4` / `.mf4z` | ASAM MDF v4 measurement data (via asammdf)                   |
+| `.mf4` / `.mf4z` | ASAM MDF v4 measurements or raw CAN logs (DBC decoding)     |
 | `.blf`           | CAN bus binary log                                           |
 | `.trc`           | CAN bus trace log                                            |
 | `.asc`           | CAN bus ASCII log                                            |
-| `.dbc`           | CAN database for signal decoding (required with BLF/TRC/ASC) |
+| `.dbc`           | CAN database for BLF/TRC/ASC and raw CAN MF4 recordings       |
 
 - Auto-detects `Time` / `timestamp` columns as the default X axis
 - Opening or merging a CAN log without DBC files prompts you to select one or more DBC files, or reuse those from the previous CAN log in the current session
 - CAN signals are named as `Message.Signal` and plotted at their own receive timestamps; markers represent decoded samples
 - When a message appears on more than one CAN channel, each channel gets its own signals, named `CH<channel>.Message.Signal`
 - CAN expressions use a shared, forward-filled timeline to align signals for calculations
+- MF4 measurement channels retain their own timestamps; opening ordinary measurements does not require DBC files
+- Mixed MF4 recordings keep ordinary measurement channels alongside decoded CAN signals
 - Loading or merging a CAN log opens a statistics window with duration, frame counts, decoding results, and errors
 
 ### Plot Interaction
@@ -92,6 +94,9 @@ toucan-plot data.csv
 
 # Open an MF4 measurement file
 toucan-plot recording.mf4
+
+# Decode a raw CAN MF4 recording with one or more DBC files
+toucan-plot recording.mf4 standard.dbc debug.dbc
 
 # Open a CAN log with DBC decoding
 toucan-plot recording.blf signals.dbc

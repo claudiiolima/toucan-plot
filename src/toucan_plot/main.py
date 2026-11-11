@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 
 import matplotlib as mpl
 import numpy as np
@@ -17,6 +18,7 @@ from toucan_plot.utils import (
     can_log_load_worker,
     csv_load_worker,
     feather_load_worker,
+    is_can_log,
     mf4_load_worker,
     styles,
 )
@@ -1248,7 +1250,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for file_entry in self._loaded_files:
             if series_idx in file_entry['series_indices']:
                 extension = os.path.splitext(file_entry['name'])[1].lower()
-                return extension in ('.blf', '.trc', '.asc')
+                return extension in ('.blf', '.trc', '.asc') or file_entry.get('is_can_log', False)
         return False
 
     def show_plot_style_dialog(self):
@@ -1355,6 +1357,32 @@ class MainWindow(QtWidgets.QMainWindow):
         buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Apply).clicked.connect(apply_style)
         dlg.exec()
 
+    def _find_can_logs(self, paths):
+        """Inspect MF4 metadata in the background, including archive extraction."""
+        can_paths = [p for p in paths if os.path.splitext(p)[1].lower() in ('.blf', '.trc', '.asc')]
+        mf4_paths = [p for p in paths if os.path.splitext(p)[1].lower() in ('.mf4', '.mf4z')]
+        if not mf4_paths:
+            return can_paths
+
+        progress = QtWidgets.QProgressDialog('Inspecting MF4 recordings...', None, 0, len(mf4_paths), self)
+        progress.setWindowTitle('Loading')
+        progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            futures = [(path, executor.submit(is_can_log, path)) for path in mf4_paths]
+
+            def poll():
+                progress.setValue(sum(future.done() for _, future in futures))
+
+            timer = QtCore.QTimer(progress)
+            timer.timeout.connect(poll)
+            timer.start(50)
+            progress.exec()
+            timer.stop()
+            can_paths.extend(path for path, future in futures if future.result())
+        return can_paths
+
     def _select_dbc_files(self, can_path):
         if self._dbc_paths:
             question = QtWidgets.QMessageBox(self)
@@ -1386,10 +1414,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if not paths:
             return
         previous_file = self._loaded_files[-1] if self._loaded_files else None
-        blf_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.blf', '.trc', '.asc')]
+        blf_files = self._find_can_logs(paths)
         dbc_files = [p for p in paths if os.path.splitext(p)[1].lower() == '.dbc']
         csv_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.csv', '.smv')]
-        mf4_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.mf4', '.mf4z')]
+        mf4_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.mf4', '.mf4z') and p not in blf_files]
         feather_files = [p for p in paths if os.path.splitext(p)[1].lower() == '.feather']
 
         if blf_files and not dbc_files:
@@ -1799,10 +1827,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         previous_file = self._loaded_files[-1] if self._loaded_files else None
-        blf_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.blf', '.trc', '.asc')]
+        blf_files = self._find_can_logs(paths)
         dbc_files = [p for p in paths if os.path.splitext(p)[1].lower() == '.dbc']
         csv_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.csv', '.smv')]
-        mf4_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.mf4', '.mf4z')]
+        mf4_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.mf4', '.mf4z') and p not in blf_files]
         feather_files = [p for p in paths if os.path.splitext(p)[1].lower() == '.feather']
 
         if blf_files and not dbc_files:
@@ -2087,6 +2115,7 @@ class MainWindow(QtWidgets.QMainWindow):
             x_col, all_columns, prefix, time_origin=time_origin,
             can_samples=result_data.get('can_samples', {}),
         )
+        self._loaded_files[-1]['is_can_log'] = True
         self._show_can_statistics(blf_path, result_data['statistics'])
 
     def _load_csv(self, path):
@@ -2197,7 +2226,7 @@ class MainWindow(QtWidgets.QMainWindow):
         QtWidgets.QMessageBox.information(self, 'CAN statistics', summary)
 
     def _load_blf(self, blf_path, dbc_paths):
-        """Load a BLF file using a worker process with live progress."""
+        """Load a CAN log using a worker process with live progress."""
         queue = multiprocessing.Queue()
         proc = multiprocessing.Process(target=can_log_load_worker, args=(blf_path, dbc_paths, queue))
 
@@ -2278,6 +2307,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.series_list.append((name, lambda x, f, _d=data: _d, x_array))
             file_entry['series_indices'].append(idx)
         self._set_can_samples(file_entry, result_data.get('can_samples', {}), x_array)
+        file_entry['is_can_log'] = True
         self._loaded_files.append(file_entry)
         self._merge_action.setEnabled(True)
 
@@ -2313,6 +2343,8 @@ class MainWindow(QtWidgets.QMainWindow):
                             progress.setValue(pct)
                         if label:
                             progress.setLabelText(label)
+                    elif msg[0] == 'can_samples':
+                        result_data['can_samples'] = msg[1]
                     elif msg[0] == 'result':
                         result_data['data'] = msg[1]
                         progress.setValue(100)
@@ -2365,6 +2397,7 @@ class MainWindow(QtWidgets.QMainWindow):
             idx = len(self.series_list)
             self.series_list.append((name, lambda x, f, _d=data: _d, x_array))
             file_entry['series_indices'].append(idx)
+        self._set_can_samples(file_entry, result_data.get('can_samples', {}), x_array)
         self._loaded_files.append(file_entry)
         self._merge_action.setEnabled(True)
 
@@ -2399,6 +2432,8 @@ class MainWindow(QtWidgets.QMainWindow):
                             progress.setValue(pct)
                         if label:
                             progress.setLabelText(label)
+                    elif msg[0] == 'can_samples':
+                        result_data['can_samples'] = msg[1]
                     elif msg[0] == 'result':
                         result_data['data'] = msg[1]
                         progress.setValue(100)
@@ -2438,6 +2473,7 @@ class MainWindow(QtWidgets.QMainWindow):
             idx = len(self.series_list)
             self.series_list.append((prefixed_name, lambda x, f, _d=data: _d, x_array))
             file_entry['series_indices'].append(idx)
+        self._set_can_samples(file_entry, result_data.get('can_samples', {}), x_array, prefix=f'{prefix}: ')
         self._loaded_files.append(file_entry)
 
     def _load_feather(self, path):
@@ -3600,13 +3636,13 @@ def main():
     parser = argparse.ArgumentParser(
         prog='toucan-plot',
         description='TouCAN-Plot — Interactive plotting tool for CSV, SMV, and CAN log (BLF/TRC/ASC) files.',
-        epilog='BLF, TRC, and ASC files require at least one DBC file for signal decoding.\n'
+        epilog='BLF, TRC, ASC, and raw CAN MF4 files require at least one DBC file for signal decoding.\n'
                'Example: toucan-plot log.blf signals.dbc',
     )
     parser.add_argument(
         'files', nargs='*', metavar='FILE',
         help='Data files to open on startup.\nCSV and SMV files are loaded directly.\n'
-             'BLF, TRC, and ASC files prompt for DBC files if none are provided.',
+             'BLF, TRC, ASC, and raw CAN MF4 files prompt for DBC files if none are provided.',
     )
     args = parser.parse_args()
 

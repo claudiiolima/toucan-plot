@@ -4,7 +4,8 @@ import os
 import can
 import cantools
 import numpy as np
-from asammdf import MDF
+from asammdf import MDF, Source
+from asammdf.blocks.v4_constants import FLAG_CG_BUS_EVENT
 
 
 def detect_delimiter(path):
@@ -62,6 +63,30 @@ def csv_load_worker(path, queue):
         queue.put(('error', str(e)))
 
 
+def is_can_log(path):
+    """Identify CAN logs, inspecting only metadata for MF4 recordings."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in ('.blf', '.trc', '.asc'):
+        return True
+    if ext in ('.mf4', '.mf4z'):
+        try:
+            with MDF(path, process_bus_logging=False) as mdf:
+                for group in mdf.groups:
+                    cg = group.channel_group
+                    source = cg.acq_source
+                    if (cg.cycles_nr and cg.flags & FLAG_CG_BUS_EVENT and source is not None
+                            and source.source_type & Source.SOURCE_BUS
+                            and source.bus_type == Source.BUS_TYPE_CAN
+                            and any(channel.name in ('CAN_DataFrame', 'CAN_RemoteFrame', 'CAN_ErrorFrame')
+                                    for channel in group.channels)):
+                        return True
+                return False
+        except Exception:
+            # Let the measurement worker report unreadable files through the UI.
+            return False
+    return False
+
+
 def _can_reader(path):
     """Return the appropriate python-can reader for the file extension."""
     ext = os.path.splitext(path)[1].lower()
@@ -69,6 +94,8 @@ def _can_reader(path):
         return can.TRCReader(path)
     if ext == '.asc':
         return can.ASCReader(path, relative_timestamp=False)
+    if ext in ('.mf4', '.mf4z'):
+        return can.MF4Reader(path)
     return can.BLFReader(path)
 
 
@@ -81,7 +108,7 @@ def _can_signal_name(channel, message_name, signal_name, message_channels):
 
 
 def can_log_load_worker(blf_path, dbc_paths, queue):
-    """Multiprocessing worker for CAN log loading (BLF/TRC). Sends progress via queue."""
+    """Decode CAN logs with DBC files, retaining samples and reporting progress."""
     try:
         queue.put(('progress', 5, 'Loading DBC files...'))
         db = cantools.database.Database()
@@ -136,7 +163,15 @@ def can_log_load_worker(blf_path, dbc_paths, queue):
                     key = (msg.channel, db_msg.name, signal_name)
                     signal_data.setdefault(key, []).append((t, float(value)))
 
-        if not signal_data:
+        measurements = {}
+        if os.path.splitext(blf_path)[1].lower() in ('.mf4', '.mf4z'):
+            with MDF(blf_path, process_bus_logging=False) as mdf:
+                measurements = _mf4_numeric_samples(mdf, queue)
+                start_time = mdf.header.start_time.timestamp()
+                measurements = {name: (timestamps + start_time, values)
+                                for name, (timestamps, values) in measurements.items()}
+
+        if not signal_data and not measurements:
             queue.put(('error', 'No CAN messages could be decoded with the provided DBC file(s).'))
             return
 
@@ -145,12 +180,21 @@ def can_log_load_worker(blf_path, dbc_paths, queue):
             _can_signal_name(channel, message_name, signal_name, channels_by_message[message_name]): pairs
             for (channel, message_name, signal_name), pairs in signal_data.items()
         }
+        # Keep ordinary measurements in mixed CAN/measurement recordings as well.
+        for name in list(measurements):
+            if name in signal_data:
+                unique_name = f'MF4.{name}'
+                while unique_name in signal_data or unique_name in measurements:
+                    unique_name = f'MF4.{unique_name}'
+                measurements[unique_name] = measurements.pop(name)
 
         queue.put(('progress', 60, f'Building time index ({msg_count} messages)...'))
         all_timestamps = set()
         for pairs in signal_data.values():
             for t, _ in pairs:
                 all_timestamps.add(t)
+        for timestamps, _ in measurements.values():
+            all_timestamps.update(timestamps)
         all_timestamps = sorted(all_timestamps)
 
         t0 = all_timestamps[0] if all_timestamps else 0.0
@@ -183,8 +227,14 @@ def can_log_load_worker(blf_path, dbc_paths, queue):
             if (sig_idx + 1) % 10 == 0 or sig_idx == total_signals - 1:
                 queue.put(('progress', pct, f'Processing signal {sig_idx + 1}/{total_signals}...'))
 
+        for name, (timestamps, values) in measurements.items():
+            elapsed = timestamps - t0
+            can_samples[name] = (elapsed, values)
+            all_columns[name] = np.interp(x_array, elapsed, values)
+
+        duration = last_timestamp - first_timestamp if first_timestamp is not None else 0.0
         stats.update(total_frames=msg_count, unique_ids=len(frame_ids),
-                     channels=sorted(channels), duration=last_timestamp - first_timestamp,
+                     channels=sorted(channels), duration=duration,
                      decoded_signals=total_signals)
         queue.put(('can_samples', can_samples))
         queue.put(('can_statistics', stats))
@@ -193,76 +243,67 @@ def can_log_load_worker(blf_path, dbc_paths, queue):
         queue.put(('error', str(e)))
 
 
+def _mf4_numeric_samples(mdf, queue):
+    """Extract ordinary numeric channels without bus-event metadata."""
+    native_samples = {}
+    channel_names = [
+        (channel.name, i, j)
+        for i, group in enumerate(mdf.groups)
+        if not group.channel_group.flags & FLAG_CG_BUS_EVENT
+        for j, channel in enumerate(group.channels)
+        if channel.name and j != mdf.masters_db.get(i)
+    ]
+    total = len(channel_names)
+    queue.put(('progress', 25, f'Processing {total} channels...'))
+    reserved_names = {'Time', *(name for name, _, _ in channel_names)}
+    for idx, (name, group_idx, ch_idx) in enumerate(channel_names):
+        try:
+            sig = mdf.get(group=group_idx, index=ch_idx)
+        except Exception:
+            continue
+
+        if (sig.samples.size == 0 or sig.samples.ndim != 1
+                or not np.issubdtype(sig.samples.dtype, np.number)):
+            continue
+
+        samples = sig.samples.astype(float)
+        timestamps = sig.timestamps
+        if name == 'Time' or name in native_samples:
+            base = f'{name} [group {group_idx}, channel {ch_idx}]'
+            name = base
+            suffix = 2
+            while name in reserved_names or name in native_samples:
+                name = f'{base} ({suffix})'
+                suffix += 1
+        native_samples[name] = (timestamps, samples)
+
+        pct = 25 + int(60 * (idx + 1) / total)
+        if (idx + 1) % 20 == 0 or idx == total - 1:
+            queue.put(('progress', pct, f'Processing channel {idx + 1}/{total}...'))
+    return native_samples
+
+
 def mf4_load_worker(path, queue):
     """Multiprocessing worker for MF4 loading via asammdf. Sends progress via queue."""
     try:
         queue.put(('progress', 5, 'Opening MF4 file...'))
-        mdf = MDF(path)
+        with MDF(path) as mdf:
+            queue.put(('progress', 15, 'Extracting channels...'))
+            native_samples = _mf4_numeric_samples(mdf, queue)
 
-        queue.put(('progress', 15, 'Extracting channels...'))
-        # Collect all non-empty numeric channels
-        channel_names = []
-        for i, group in enumerate(mdf.groups):
-            for j, channel in enumerate(group.channels):
-                name = channel.name
-                if name and name != 't':
-                    channel_names.append((name, i, j))
-
-        if not channel_names:
-            queue.put(('error', 'No channels found in MF4 file.'))
-            mdf.close()
-            return
-
-        queue.put(('progress', 25, f'Processing {len(channel_names)} channels...'))
-        all_columns = {}
-        x_col = None
-        total = len(channel_names)
-
-        for idx, (name, group_idx, ch_idx) in enumerate(channel_names):
-            try:
-                sig = mdf.get(name, group=group_idx, index=ch_idx)
-            except Exception:
-                continue
-
-            # Skip non-numeric or empty signals
-            if sig.samples.size == 0:
-                continue
-            if sig.samples.ndim != 1:
-                continue
-            if not np.issubdtype(sig.samples.dtype, np.number):
-                continue
-
-            timestamps = sig.timestamps
-            try:
-                samples = sig.samples.astype(float)
-            except (ValueError, TypeError):
-                continue
-
-            # Use the first valid channel's timestamps as x axis
-            if x_col is None:
-                x_col = 'Time'
-                all_columns['Time'] = timestamps
-
-            # If this channel's timestamps match the common time axis, use directly
-            common_t = all_columns['Time']
-            if len(timestamps) == len(common_t) and np.allclose(timestamps, common_t):
-                all_columns[name] = samples
-            else:
-                # Interpolate onto the common time axis
-                all_columns[name] = np.interp(common_t, timestamps, samples)
-
-            pct = 25 + int(70 * (idx + 1) / total)
-            if (idx + 1) % 20 == 0 or idx == total - 1:
-                queue.put(('progress', pct, f'Processing channel {idx + 1}/{total}...'))
-
-        mdf.close()
-
-        if x_col is None or len(all_columns) <= 1:
+        if not native_samples:
             queue.put(('error', 'No numeric channels could be extracted from the MF4 file.'))
             return
 
+        queue.put(('progress', 90, 'Aligning channel timestamps...'))
+        common_t = np.unique(np.concatenate([t for t, _ in native_samples.values()]))
+        all_columns = {'Time': common_t}
+        for name, (timestamps, samples) in native_samples.items():
+            all_columns[name] = np.interp(common_t, timestamps, samples)
+
         queue.put(('progress', 98, 'Finalizing...'))
-        queue.put(('result', (x_col, all_columns)))
+        queue.put(('can_samples', native_samples))
+        queue.put(('result', ('Time', all_columns)))
     except Exception as e:
         queue.put(('error', str(e)))
 
