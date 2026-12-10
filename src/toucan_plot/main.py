@@ -1,6 +1,7 @@
 import ast
 import multiprocessing
 import os
+import queue as queue_module
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -18,6 +19,7 @@ from toucan_plot.utils import (
     can_log_load_worker,
     csv_load_worker,
     feather_load_worker,
+    hdf5_load_worker,
     is_can_log,
     mf4_load_worker,
     styles,
@@ -1419,6 +1421,7 @@ class MainWindow(QtWidgets.QMainWindow):
         csv_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.csv', '.smv')]
         mf4_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.mf4', '.mf4z') and p not in blf_files]
         feather_files = [p for p in paths if os.path.splitext(p)[1].lower() == '.feather']
+        hdf5_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.h5', '.hdf5')]
 
         if blf_files and not dbc_files:
             dbc_files = self._select_dbc_files(blf_files[0])
@@ -1460,6 +1463,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._enable_merged_mode()
                 self._merge_load_feather(path, os.path.basename(path))
 
+        for path in hdf5_files:
+            if not first_loaded:
+                first_loaded = self._load_hdf5(path)
+            else:
+                self._merge_load_hdf5(path, os.path.basename(path))
+
         if self._merged_mode and self.series_list:
             file_names = [f['name'] for f in self._loaded_files]
             self.update_plot()
@@ -1468,14 +1477,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._home_autoscale()
 
     def open_file(self):
-        file_filter = "All supported files (*.csv *.smv *.blf *.trc *.asc *.dbc *.mf4 *.mf4z *.feather);;CSV files (*.csv *.smv);;MF4 files (*.mf4 *.mf4z);;Feather files (*.feather);;CAN files (*.blf *.trc *.asc *.dbc);;All files (*)"
+        file_filter = "All supported files (*.csv *.smv *.blf *.trc *.asc *.dbc *.mf4 *.mf4z *.feather *.h5 *.hdf5);;CSV files (*.csv *.smv);;MF4 files (*.mf4 *.mf4z);;Feather files (*.feather);;HDF5 files (*.h5 *.hdf5);;CAN files (*.blf *.trc *.asc *.dbc);;All files (*)"
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(self, 'Open File', '', file_filter)
         self.open_files(paths)
 
     # --- Drag & drop support: dropping files behaves like File -> Open ---
     _SUPPORTED_DROP_EXTS = (
         '.csv', '.smv', '.blf', '.trc', '.asc', '.dbc',
-        '.mf4', '.mf4z', '.feather',
+        '.mf4', '.mf4z', '.feather', '.h5', '.hdf5',
     )
 
     def _extract_dropped_paths(self, mime_data):
@@ -1821,7 +1830,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def merge_file(self):
         """Open additional files and append their series to the existing plot session."""
-        file_filter = "All supported files (*.csv *.smv *.blf *.trc *.asc *.dbc *.mf4 *.mf4z *.feather);;CSV files (*.csv *.smv);;MF4 files (*.mf4 *.mf4z);;Feather files (*.feather);;CAN files (*.blf *.trc *.asc *.dbc);;All files (*)"
+        file_filter = "All supported files (*.csv *.smv *.blf *.trc *.asc *.dbc *.mf4 *.mf4z *.feather *.h5 *.hdf5);;CSV files (*.csv *.smv);;MF4 files (*.mf4 *.mf4z);;Feather files (*.feather);;HDF5 files (*.h5 *.hdf5);;CAN files (*.blf *.trc *.asc *.dbc);;All files (*)"
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(self, 'Merge Files', '', file_filter)
         if not paths:
             return
@@ -1832,13 +1841,22 @@ class MainWindow(QtWidgets.QMainWindow):
         csv_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.csv', '.smv')]
         mf4_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.mf4', '.mf4z') and p not in blf_files]
         feather_files = [p for p in paths if os.path.splitext(p)[1].lower() == '.feather']
+        hdf5_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.h5', '.hdf5')]
+
+        if self.series_list and self._x_col_name == 'Sample index' and (csv_files or blf_files or mf4_files or feather_files):
+            QtWidgets.QMessageBox.warning(
+                self, 'Incompatible axes',
+                'Cannot merge other file formats into sample-index waveforms. Open those files separately.',
+            )
+            return
 
         if blf_files and not dbc_files:
             dbc_files = self._select_dbc_files(blf_files[0])
             if not dbc_files:
                 return
 
-        self._enable_merged_mode()
+        if csv_files or blf_files or mf4_files or feather_files:
+            self._enable_merged_mode()
 
         for path in csv_files:
             basename = os.path.basename(path)
@@ -1856,6 +1874,12 @@ class MainWindow(QtWidgets.QMainWindow):
         for path in feather_files:
             basename = os.path.basename(path)
             self._merge_load_feather(path, basename)
+
+        for path in hdf5_files:
+            self._merge_load_hdf5(path, os.path.basename(path))
+
+        if not self._loaded_files or self._loaded_files[-1] is previous_file:
+            return
 
         if self.series_list:
             file_names = [f['name'] for f in self._loaded_files]
@@ -2319,55 +2343,97 @@ class MainWindow(QtWidgets.QMainWindow):
             self.show_series_selector()
         self._home_autoscale()
 
-    def _load_mf4(self, path):
-        """Load an MF4 file using a worker process with live progress."""
-        queue = multiprocessing.Queue()
-        proc = multiprocessing.Process(target=mf4_load_worker, args=(path, queue))
+    def _load_hdf5(self, path):
+        return self._load_measurement(path, hdf5_load_worker)
 
+    def _merge_load_hdf5(self, path, prefix):
+        return self._merge_load_measurement(path, prefix, hdf5_load_worker)
+
+    def _load_mf4(self, path):
+        return self._load_measurement(path, mf4_load_worker)
+
+    def _merge_load_mf4(self, path, prefix):
+        return self._merge_load_measurement(path, prefix, mf4_load_worker)
+
+    def _show_import_warnings(self, path, warnings, *, append=False):
+        """Keep automatic import notices visible without requiring confirmation."""
+        if not append:
+            self._import_notices = {}
+        elif not hasattr(self, '_import_notices'):
+            self._import_notices = {}
+        if warnings:
+            self._import_notices[path] = warnings
+        if self._import_notices:
+            message = ' '.join(f'{os.path.basename(source)}: ' + ' '.join(notices)
+                               for source, notices in self._import_notices.items())
+            self.statusBar().showMessage(message)
+            self.statusBar().setToolTip(message)
+        else:
+            self.statusBar().clearMessage()
+            self.statusBar().setToolTip('')
+
+    def _read_measurement_file(self, path, worker):
+        """Run a measurement reader without mutating the current plot session."""
+        queue = multiprocessing.Queue()
+        proc = multiprocessing.Process(target=worker, args=(path, queue))
         progress = QtWidgets.QProgressDialog(f'Loading {os.path.basename(path)}...', None, 0, 100, self)
         progress.setWindowTitle('Loading')
         progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
         progress.setMinimumDuration(0)
         progress.setValue(0)
-
         result_data = {}
 
         def poll():
-            try:
-                while not queue.empty():
+            while True:
+                try:
                     msg = queue.get_nowait()
-                    if msg[0] == 'progress':
-                        pct = msg[1]
-                        label = msg[2] if len(msg) > 2 else ''
-                        if pct >= 0:
-                            progress.setValue(pct)
-                        if label:
-                            progress.setLabelText(label)
-                    elif msg[0] == 'can_samples':
-                        result_data['can_samples'] = msg[1]
-                    elif msg[0] == 'result':
-                        result_data['data'] = msg[1]
-                        progress.setValue(100)
-                        progress.close()
-                    elif msg[0] == 'error':
-                        result_data['error'] = msg[1]
-                        progress.close()
-            except Exception:
-                pass
+                except queue_module.Empty:
+                    break
+                if msg[0] == 'progress':
+                    if msg[1] >= 0:
+                        progress.setValue(msg[1])
+                    if len(msg) > 2:
+                        progress.setLabelText(msg[2])
+                elif msg[0] in ('can_samples', 'warnings'):
+                    result_data[msg[0]] = msg[1]
+                elif msg[0] == 'result':
+                    result_data['data'] = msg[1]
+                    progress.setValue(100)
+                    progress.close()
+                elif msg[0] == 'error':
+                    result_data['error'] = msg[1]
+                    progress.close()
+            if proc.exitcode is not None and 'data' not in result_data and 'error' not in result_data:
+                result_data['error'] = f'File reader exited without a result (code {proc.exitcode}).'
+                progress.close()
 
         timer = QtCore.QTimer(progress)
         timer.timeout.connect(poll)
         timer.start(50)
-        proc.start()
-        progress.exec()
-        timer.stop()
-        proc.join(timeout=10)
+        try:
+            proc.start()
+            progress.exec()
+        except Exception as exc:
+            result_data['error'] = str(exc)
+        finally:
+            timer.stop()
+            if proc.pid is not None:
+                proc.join(timeout=1)
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join()
+            queue.close()
 
         if 'error' in result_data:
             QtWidgets.QMessageBox.warning(self, 'Error', result_data['error'])
-            return
-        if 'data' not in result_data:
-            return
+            return None
+        return result_data if 'data' in result_data else None
+
+    def _load_measurement(self, path, worker):
+        """Load measurement channels through the shared worker protocol."""
+        result_data = self._read_measurement_file(path, worker)
+        if result_data is None:
+            return False
 
         x_col, all_columns = result_data['data']
         x_array = all_columns[x_col]
@@ -2407,58 +2473,24 @@ class MainWindow(QtWidgets.QMainWindow):
         if not loaded:
             self.show_series_selector()
         self._home_autoscale()
+        self._show_import_warnings(path, result_data.get('warnings', []))
+        return True
 
-    def _merge_load_mf4(self, path, prefix):
-        """Load an MF4 file and append its series (prefixed) to the existing series_list."""
-        queue = multiprocessing.Queue()
-        proc = multiprocessing.Process(target=mf4_load_worker, args=(path, queue))
-
-        progress = QtWidgets.QProgressDialog(f'Loading {os.path.basename(path)}...', None, 0, 100, self)
-        progress.setWindowTitle('Loading')
-        progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
-        progress.setMinimumDuration(0)
-        progress.setValue(0)
-
-        result_data = {}
-
-        def poll():
-            try:
-                while not queue.empty():
-                    msg = queue.get_nowait()
-                    if msg[0] == 'progress':
-                        pct = msg[1]
-                        label = msg[2] if len(msg) > 2 else ''
-                        if pct >= 0:
-                            progress.setValue(pct)
-                        if label:
-                            progress.setLabelText(label)
-                    elif msg[0] == 'can_samples':
-                        result_data['can_samples'] = msg[1]
-                    elif msg[0] == 'result':
-                        result_data['data'] = msg[1]
-                        progress.setValue(100)
-                        progress.close()
-                    elif msg[0] == 'error':
-                        result_data['error'] = msg[1]
-                        progress.close()
-            except Exception:
-                pass
-
-        timer = QtCore.QTimer(progress)
-        timer.timeout.connect(poll)
-        timer.start(50)
-        proc.start()
-        progress.exec()
-        timer.stop()
-        proc.join(timeout=10)
-
-        if 'error' in result_data:
-            QtWidgets.QMessageBox.warning(self, 'Error', result_data['error'])
-            return
-        if 'data' not in result_data:
-            return
+    def _merge_load_measurement(self, path, prefix, worker):
+        """Read measurement channels before changing the existing merged session."""
+        result_data = self._read_measurement_file(path, worker)
+        if result_data is None:
+            return False
 
         x_col, all_columns = result_data['data']
+        if self.series_list:
+            if (x_col == 'Sample index') != (self._x_col_name == 'Sample index'):
+                QtWidgets.QMessageBox.warning(
+                    self, 'Incompatible axes',
+                    'Cannot merge sample-index waveforms with other axes. Open this file separately.',
+                )
+                return False
+        self._enable_merged_mode()
         x_array = all_columns[x_col]
 
         if len(self.series_list) == 0:
@@ -2475,6 +2507,8 @@ class MainWindow(QtWidgets.QMainWindow):
             file_entry['series_indices'].append(idx)
         self._set_can_samples(file_entry, result_data.get('can_samples', {}), x_array, prefix=f'{prefix}: ')
         self._loaded_files.append(file_entry)
+        self._show_import_warnings(path, result_data.get('warnings', []), append=True)
+        return True
 
     def _load_feather(self, path):
         """Load a Feather file using a worker process with live progress."""
@@ -3635,13 +3669,13 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(
         prog='toucan-plot',
-        description='TouCAN-Plot — Interactive plotting tool for CSV, SMV, and CAN log (BLF/TRC/ASC) files.',
+        description='TouCAN-Plot — Interactive plotting tool for CSV, SMV, HDF5, and CAN log (BLF/TRC/ASC) files.',
         epilog='BLF, TRC, ASC, and raw CAN MF4 files require at least one DBC file for signal decoding.\n'
                'Example: toucan-plot log.blf signals.dbc',
     )
     parser.add_argument(
         'files', nargs='*', metavar='FILE',
-        help='Data files to open on startup.\nCSV and SMV files are loaded directly.\n'
+        help='Data files to open on startup.\nCSV, SMV, and HDF5 files are loaded directly.\n'
              'BLF, TRC, ASC, and raw CAN MF4 files prompt for DBC files if none are provided.',
     )
     args = parser.parse_args()

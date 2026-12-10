@@ -7,6 +7,8 @@ import numpy as np
 from asammdf import MDF, Source
 from asammdf.blocks.v4_constants import FLAG_CG_BUS_EVENT
 
+from .hdf5 import hdf5_load_worker  # noqa: F401 -- worker exported with the other loaders
+
 
 def detect_delimiter(path):
     with open(path, 'r') as f:
