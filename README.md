@@ -75,7 +75,9 @@ HDF5 is a container rather than a universal oscilloscope format. Discovery is in
 - **File → Open** (`Ctrl+O`) — open one or more files (multi-select)
 - **File → Merge** (`Ctrl+M`) — append files to the current session
 - **Style → Customize plot style** — preset, line mode, marker, text size, grid, legend
+- **Style → Edit figure title** — add, change, or clear the title above the whole figure; also available in Customize
 - **Style → Theme** — Dark / Light (canvas, axes, legends, palettes, and icons follow the theme)
+- **Options → Print step…** — draw every Nth sample in all subplots: 1 draws all samples; 100 draws sample indices 0, 100, 200, etc. Measurements and expressions retain the full data. The interval is included in saved plot settings and image exports use the displayed samples.
 
 ### Right-Click Context Menu
 
@@ -83,6 +85,9 @@ HDF5 is a container rather than a universal oscilloscope format. Discovery is in
 - Delete subplot
 - Legend: show/hide, position (14 options), orientation, text size
 - Line style: plot / step
+- Y axis control → Y1 / Y2 / … → Edit Y-axis title (also available in Customize)
+
+Figure and Y-axis titles persist across redraws, follow the plot theme, and appear in exported images. **Options → Save plot settings** stores them with the current file's settings. Leave a title empty to remove it.
 
 ### Style Presets
 

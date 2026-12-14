@@ -77,12 +77,16 @@ class MainWindow(QtWidgets.QMainWindow):
             save_plot_settings_action.triggered.connect(self.save_plot_settings)
             if options_menu is not None:
                 options_menu.addAction(save_plot_settings_action)
+                print_step_action = options_menu.addAction('Print step…')
+                print_step_action.triggered.connect(self.edit_print_step)
 
             style_menu = menubar.addMenu('Style')
             style_action = QtGui.QAction('Customize plot style', self)
             style_action.triggered.connect(self.show_plot_style_dialog)
             if style_menu is not None:
                 style_menu.addAction(style_action)
+                figure_title_action = style_menu.addAction('Edit figure title')
+                figure_title_action.triggered.connect(self.edit_figure_title)
 
         # Icon mappings for toolbar buttons (keyed by theme variant)
         assets_dir = os.path.join(os.path.dirname(__file__), 'assets')
@@ -249,6 +253,8 @@ class MainWindow(QtWidgets.QMainWindow):
         # Keep track of series per subplot: a list of lists. Each sublist contains indices into series_list.
         # Start with no subplots (user requested the app start with none)
         self.subplot_series = []
+        self.figure_title = ''
+        self.print_step = 1
         # Parallel structure to hold per-curve properties for each subplot.
         # Each entry is a list of dicts matching the series in `subplot_series`.
         self.subplot_series_props = []
@@ -332,6 +338,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # Clear and create new axes array with shared x
         self.fig.clear()
+        if self.figure_title:
+            self.fig.suptitle(self.figure_title)
         self._plotted_line_artists = []
         self._plotted_series_snapshot = [list(s) for s in self.subplot_series]
         if nsubs == 0:
@@ -383,6 +391,9 @@ class MainWindow(QtWidgets.QMainWindow):
             for j, series_idx in enumerate(series_indices):
                 name = self.series_list[series_idx][0]
                 x_data, y = self._get_series_plot_data(series_idx, f)
+                if self.print_step > 1:
+                    x_data = np.asarray(x_data)[::self.print_step]
+                    y = np.asarray(y)[::self.print_step]
                 # get curve properties if present
                 if j < len(props_list):
                     p = props_list[j]
@@ -597,6 +608,41 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_customize_action(self):
         self._show_subplot_options_dialog()
 
+    @staticmethod
+    def _parse_print_step(value):
+        try:
+            return max(1, min(2147483647, int(value)))
+        except (TypeError, ValueError, OverflowError):
+            return 1
+
+    def edit_print_step(self):
+        interval, accepted = QtWidgets.QInputDialog.getInt(
+            self, 'Print step',
+            'Draw every Nth sample (1 = all samples):',
+            value=self.print_step, minValue=1, maxValue=2147483647)
+        if accepted:
+            self.print_step = interval
+            self.update_plot()
+
+    def edit_figure_title(self):
+        title, accepted = QtWidgets.QInputDialog.getText(
+            self, 'Figure title', 'Title (leave empty to remove):', text=self.figure_title)
+        if accepted:
+            self.figure_title = title.strip()
+            self.update_plot()
+
+    def _edit_yaxis_title(self, subplot_idx, yaxis_id):
+        axis_obj = self._subplot_axes_map[subplot_idx][yaxis_id]
+        title, accepted = QtWidgets.QInputDialog.getText(
+            self, f'Subplot {subplot_idx + 1} — Y{yaxis_id} title',
+            'Y-axis title (leave empty to remove):', text=axis_obj.get_ylabel())
+        if accepted:
+            title = title.strip()
+            settings = self._get_subplot_yaxis_settings(subplot_idx)
+            settings.setdefault(yaxis_id, self._make_default_yaxis_settings(yaxis_id))['label'] = title
+            axis_obj.set_ylabel(title)
+            self.update_plot()
+
     def _show_subplot_options_dialog(self):
         axes = list(getattr(self, 'current_axes', []))
         if not axes:
@@ -677,6 +723,7 @@ class MainWindow(QtWidgets.QMainWindow):
         form_widget = QtWidgets.QWidget()
         form_layout = QtWidgets.QFormLayout(form_widget)
 
+        figure_title_edit = QtWidgets.QLineEdit(self.figure_title)
         xlabel_edit = QtWidgets.QLineEdit(labels_state.get('xlabel', ''))
         xlim = axis_obj.get_xlim()
         x_min_edit = QtWidgets.QLineEdit(repr(float(xlim[0])))
@@ -737,11 +784,12 @@ class MainWindow(QtWidgets.QMainWindow):
         regenerate_labels_check = QtWidgets.QCheckBox('Regenerate legend labels from series names')
         regenerate_labels_check.setChecked(False)
 
+        form_layout.addRow('Figure title', figure_title_edit)
         form_layout.addRow('X label', xlabel_edit)
         form_layout.addRow('X min', x_min_edit)
         form_layout.addRow('X max', x_max_edit)
         form_layout.addRow('Y axis target', yaxis_selector)
-        form_layout.addRow('Y label', ylabel_edit)
+        form_layout.addRow('Y-axis title', ylabel_edit)
         form_layout.addRow('Y min', y_min_edit)
         form_layout.addRow('Y max', y_max_edit)
         form_layout.addRow('X scale', x_scale_combo)
@@ -850,6 +898,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         def apply_subplot_changes():
             store_selected_yaxis_fields()
+            self.figure_title = figure_title_edit.text().strip()
             labels_state['xlabel'] = xlabel_edit.text().strip()
             labels_state['ylabel_primary'] = yaxis_settings_state.get(1, {}).get('label', '')
             secondary_ids = sorted(yaxis_id for yaxis_id in yaxis_settings_state if yaxis_id != 1)
@@ -861,7 +910,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 refresh_curves_list()
 
             self.subplot_axes_labels[subplot_idx] = dict(labels_state)
-            self.subplot_yaxis_settings[subplot_idx] = {int(yaxis_id): dict(settings) for yaxis_id, settings in yaxis_settings_state.items()}
             self.subplot_series_props[subplot_idx] = [dict(props) for props in props_state]
             self.subplot_config[subplot_idx] = {
                 'legend_show': legend_show_check.isChecked(),
@@ -883,6 +931,25 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._skip_runtime_style_capture = False
 
             if subplot_idx < len(self.current_axes):
+                # Redraw replaces the axes and captures their previous settings.
+                # Apply edits to the current axes, then capture the edited state.
+                self.subplot_yaxis_settings[subplot_idx] = {
+                    int(yaxis_id): dict(settings) for yaxis_id, settings in yaxis_settings_state.items()
+                }
+                for yaxis_id, target_axis in self._subplot_axes_map[subplot_idx].items():
+                    settings = yaxis_settings_state[yaxis_id]
+                    target_axis.set_ylabel(settings.get('label', ''), fontsize=int(legend_fontsize_spin.value()))
+                    try:
+                        target_axis.set_yscale(settings.get('scale', 'linear'))
+                    except Exception as exc:
+                        QtWidgets.QMessageBox.warning(dlg, 'Scale error', f'Failed to apply Y{yaxis_id} scale:\n{exc}')
+                    y_min, y_max = settings.get('y_min'), settings.get('y_max')
+                    if y_min is not None and y_max is not None:
+                        try:
+                            target_axis.set_ylim(y_min, y_max)
+                        except Exception as exc:
+                            QtWidgets.QMessageBox.warning(dlg, 'Limits error', f'Failed to apply Y{yaxis_id} limits:\n{exc}')
+                self._capture_subplot_yaxis_runtime_state(subplot_idx)
                 updated_ax = self.current_axes[subplot_idx]
                 try:
                     updated_ax.set_xscale(x_scale_combo.currentText())
@@ -1605,6 +1672,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         try:
             root = ET.Element('toucan_plot_settings', version='1')
+            root.set('print_step', str(self.print_step))
+            ET.SubElement(root, 'figure_title').text = self.figure_title
 
             defaults_el = ET.SubElement(root, 'default_plot_style')
             for key in ('legend_show', 'legend_pos', 'legend_orient', 'legend_fontsize', 'plot_mode', 'grid_show', 'marker'):
@@ -1811,6 +1880,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.subplot_yaxis_settings = new_subplot_yaxis_settings
             self.subplot_config = new_subplot_config
 
+            self.figure_title = root.findtext('figure_title', default='')
+            self.print_step = self._parse_print_step(root.get('print_step', '1'))
             if self._current_theme == 'dark':
                 self._reload_series_colors()
             self.update_plot()
@@ -2202,6 +2273,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # Clear existing series and subplots
         self.series_list.clear()
         self.subplot_series.clear()
+        self.figure_title = ''
         self.subplot_series_props.clear()
         self.subplot_axes_labels.clear()
         self.subplot_yaxis_settings.clear()
@@ -2314,6 +2386,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # Clear existing series and subplots
         self.series_list.clear()
         self.subplot_series.clear()
+        self.figure_title = ''
         self.subplot_series_props.clear()
         self.subplot_axes_labels.clear()
         self.subplot_yaxis_settings.clear()
@@ -2447,6 +2520,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # Clear existing series and subplots
         self.series_list.clear()
         self.subplot_series.clear()
+        self.figure_title = ''
         self.subplot_series_props.clear()
         self.subplot_axes_labels.clear()
         self.subplot_yaxis_settings.clear()
@@ -2570,6 +2644,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # Clear existing series and subplots
         self.series_list.clear()
         self.subplot_series.clear()
+        self.figure_title = ''
         self.subplot_series_props.clear()
         self.subplot_axes_labels.clear()
         self.subplot_yaxis_settings.clear()
@@ -3565,6 +3640,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 axis_obj = axis_map[y_id]
                 axis_title = f'Y{y_id}'
                 axis_submenu = y_axes_menu.addMenu(axis_title)
+                title_action = axis_submenu.addAction('Edit Y-axis title')
+                title_action.triggered.connect(
+                    lambda checked=False, yaxis_id=y_id: self._edit_yaxis_title(ax_index, yaxis_id))
 
                 fit_visible_action = QtGui.QAction('Fit visible X window', self)
                 def make_fit_visible_handler(target_axis, primary_axis):
