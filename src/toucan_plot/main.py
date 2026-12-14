@@ -1,6 +1,7 @@
 import ast
 import multiprocessing
 import os
+import queue as queue_module
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -18,6 +19,7 @@ from toucan_plot.utils import (
     can_log_load_worker,
     csv_load_worker,
     feather_load_worker,
+    hdf5_load_worker,
     is_can_log,
     mf4_load_worker,
     styles,
@@ -75,12 +77,16 @@ class MainWindow(QtWidgets.QMainWindow):
             save_plot_settings_action.triggered.connect(self.save_plot_settings)
             if options_menu is not None:
                 options_menu.addAction(save_plot_settings_action)
+                print_step_action = options_menu.addAction('Print step…')
+                print_step_action.triggered.connect(self.edit_print_step)
 
             style_menu = menubar.addMenu('Style')
             style_action = QtGui.QAction('Customize plot style', self)
             style_action.triggered.connect(self.show_plot_style_dialog)
             if style_menu is not None:
                 style_menu.addAction(style_action)
+                figure_title_action = style_menu.addAction('Edit figure title')
+                figure_title_action.triggered.connect(self.edit_figure_title)
 
         # Icon mappings for toolbar buttons (keyed by theme variant)
         assets_dir = os.path.join(os.path.dirname(__file__), 'assets')
@@ -247,6 +253,8 @@ class MainWindow(QtWidgets.QMainWindow):
         # Keep track of series per subplot: a list of lists. Each sublist contains indices into series_list.
         # Start with no subplots (user requested the app start with none)
         self.subplot_series = []
+        self.figure_title = ''
+        self.print_step = 1
         # Parallel structure to hold per-curve properties for each subplot.
         # Each entry is a list of dicts matching the series in `subplot_series`.
         self.subplot_series_props = []
@@ -330,6 +338,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # Clear and create new axes array with shared x
         self.fig.clear()
+        if self.figure_title:
+            self.fig.suptitle(self.figure_title)
         self._plotted_line_artists = []
         self._plotted_series_snapshot = [list(s) for s in self.subplot_series]
         if nsubs == 0:
@@ -381,6 +391,9 @@ class MainWindow(QtWidgets.QMainWindow):
             for j, series_idx in enumerate(series_indices):
                 name = self.series_list[series_idx][0]
                 x_data, y = self._get_series_plot_data(series_idx, f)
+                if self.print_step > 1:
+                    x_data = np.asarray(x_data)[::self.print_step]
+                    y = np.asarray(y)[::self.print_step]
                 # get curve properties if present
                 if j < len(props_list):
                     p = props_list[j]
@@ -595,6 +608,41 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_customize_action(self):
         self._show_subplot_options_dialog()
 
+    @staticmethod
+    def _parse_print_step(value):
+        try:
+            return max(1, min(2147483647, int(value)))
+        except (TypeError, ValueError, OverflowError):
+            return 1
+
+    def edit_print_step(self):
+        interval, accepted = QtWidgets.QInputDialog.getInt(
+            self, 'Print step',
+            'Draw every Nth sample (1 = all samples):',
+            value=self.print_step, minValue=1, maxValue=2147483647)
+        if accepted:
+            self.print_step = interval
+            self.update_plot()
+
+    def edit_figure_title(self):
+        title, accepted = QtWidgets.QInputDialog.getText(
+            self, 'Figure title', 'Title (leave empty to remove):', text=self.figure_title)
+        if accepted:
+            self.figure_title = title.strip()
+            self.update_plot()
+
+    def _edit_yaxis_title(self, subplot_idx, yaxis_id):
+        axis_obj = self._subplot_axes_map[subplot_idx][yaxis_id]
+        title, accepted = QtWidgets.QInputDialog.getText(
+            self, f'Subplot {subplot_idx + 1} — Y{yaxis_id} title',
+            'Y-axis title (leave empty to remove):', text=axis_obj.get_ylabel())
+        if accepted:
+            title = title.strip()
+            settings = self._get_subplot_yaxis_settings(subplot_idx)
+            settings.setdefault(yaxis_id, self._make_default_yaxis_settings(yaxis_id))['label'] = title
+            axis_obj.set_ylabel(title)
+            self.update_plot()
+
     def _show_subplot_options_dialog(self):
         axes = list(getattr(self, 'current_axes', []))
         if not axes:
@@ -675,6 +723,7 @@ class MainWindow(QtWidgets.QMainWindow):
         form_widget = QtWidgets.QWidget()
         form_layout = QtWidgets.QFormLayout(form_widget)
 
+        figure_title_edit = QtWidgets.QLineEdit(self.figure_title)
         xlabel_edit = QtWidgets.QLineEdit(labels_state.get('xlabel', ''))
         xlim = axis_obj.get_xlim()
         x_min_edit = QtWidgets.QLineEdit(repr(float(xlim[0])))
@@ -735,11 +784,12 @@ class MainWindow(QtWidgets.QMainWindow):
         regenerate_labels_check = QtWidgets.QCheckBox('Regenerate legend labels from series names')
         regenerate_labels_check.setChecked(False)
 
+        form_layout.addRow('Figure title', figure_title_edit)
         form_layout.addRow('X label', xlabel_edit)
         form_layout.addRow('X min', x_min_edit)
         form_layout.addRow('X max', x_max_edit)
         form_layout.addRow('Y axis target', yaxis_selector)
-        form_layout.addRow('Y label', ylabel_edit)
+        form_layout.addRow('Y-axis title', ylabel_edit)
         form_layout.addRow('Y min', y_min_edit)
         form_layout.addRow('Y max', y_max_edit)
         form_layout.addRow('X scale', x_scale_combo)
@@ -848,6 +898,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         def apply_subplot_changes():
             store_selected_yaxis_fields()
+            self.figure_title = figure_title_edit.text().strip()
             labels_state['xlabel'] = xlabel_edit.text().strip()
             labels_state['ylabel_primary'] = yaxis_settings_state.get(1, {}).get('label', '')
             secondary_ids = sorted(yaxis_id for yaxis_id in yaxis_settings_state if yaxis_id != 1)
@@ -859,7 +910,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 refresh_curves_list()
 
             self.subplot_axes_labels[subplot_idx] = dict(labels_state)
-            self.subplot_yaxis_settings[subplot_idx] = {int(yaxis_id): dict(settings) for yaxis_id, settings in yaxis_settings_state.items()}
             self.subplot_series_props[subplot_idx] = [dict(props) for props in props_state]
             self.subplot_config[subplot_idx] = {
                 'legend_show': legend_show_check.isChecked(),
@@ -881,6 +931,25 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._skip_runtime_style_capture = False
 
             if subplot_idx < len(self.current_axes):
+                # Redraw replaces the axes and captures their previous settings.
+                # Apply edits to the current axes, then capture the edited state.
+                self.subplot_yaxis_settings[subplot_idx] = {
+                    int(yaxis_id): dict(settings) for yaxis_id, settings in yaxis_settings_state.items()
+                }
+                for yaxis_id, target_axis in self._subplot_axes_map[subplot_idx].items():
+                    settings = yaxis_settings_state[yaxis_id]
+                    target_axis.set_ylabel(settings.get('label', ''), fontsize=int(legend_fontsize_spin.value()))
+                    try:
+                        target_axis.set_yscale(settings.get('scale', 'linear'))
+                    except Exception as exc:
+                        QtWidgets.QMessageBox.warning(dlg, 'Scale error', f'Failed to apply Y{yaxis_id} scale:\n{exc}')
+                    y_min, y_max = settings.get('y_min'), settings.get('y_max')
+                    if y_min is not None and y_max is not None:
+                        try:
+                            target_axis.set_ylim(y_min, y_max)
+                        except Exception as exc:
+                            QtWidgets.QMessageBox.warning(dlg, 'Limits error', f'Failed to apply Y{yaxis_id} limits:\n{exc}')
+                self._capture_subplot_yaxis_runtime_state(subplot_idx)
                 updated_ax = self.current_axes[subplot_idx]
                 try:
                     updated_ax.set_xscale(x_scale_combo.currentText())
@@ -1419,6 +1488,7 @@ class MainWindow(QtWidgets.QMainWindow):
         csv_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.csv', '.smv')]
         mf4_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.mf4', '.mf4z') and p not in blf_files]
         feather_files = [p for p in paths if os.path.splitext(p)[1].lower() == '.feather']
+        hdf5_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.h5', '.hdf5')]
 
         if blf_files and not dbc_files:
             dbc_files = self._select_dbc_files(blf_files[0])
@@ -1460,6 +1530,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._enable_merged_mode()
                 self._merge_load_feather(path, os.path.basename(path))
 
+        for path in hdf5_files:
+            if not first_loaded:
+                first_loaded = self._load_hdf5(path)
+            else:
+                self._merge_load_hdf5(path, os.path.basename(path))
+
         if self._merged_mode and self.series_list:
             file_names = [f['name'] for f in self._loaded_files]
             self.update_plot()
@@ -1468,14 +1544,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._home_autoscale()
 
     def open_file(self):
-        file_filter = "All supported files (*.csv *.smv *.blf *.trc *.asc *.dbc *.mf4 *.mf4z *.feather);;CSV files (*.csv *.smv);;MF4 files (*.mf4 *.mf4z);;Feather files (*.feather);;CAN files (*.blf *.trc *.asc *.dbc);;All files (*)"
+        file_filter = "All supported files (*.csv *.smv *.blf *.trc *.asc *.dbc *.mf4 *.mf4z *.feather *.h5 *.hdf5);;CSV files (*.csv *.smv);;MF4 files (*.mf4 *.mf4z);;Feather files (*.feather);;HDF5 files (*.h5 *.hdf5);;CAN files (*.blf *.trc *.asc *.dbc);;All files (*)"
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(self, 'Open File', '', file_filter)
         self.open_files(paths)
 
     # --- Drag & drop support: dropping files behaves like File -> Open ---
     _SUPPORTED_DROP_EXTS = (
         '.csv', '.smv', '.blf', '.trc', '.asc', '.dbc',
-        '.mf4', '.mf4z', '.feather',
+        '.mf4', '.mf4z', '.feather', '.h5', '.hdf5',
     )
 
     def _extract_dropped_paths(self, mime_data):
@@ -1596,6 +1672,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         try:
             root = ET.Element('toucan_plot_settings', version='1')
+            root.set('print_step', str(self.print_step))
+            ET.SubElement(root, 'figure_title').text = self.figure_title
 
             defaults_el = ET.SubElement(root, 'default_plot_style')
             for key in ('legend_show', 'legend_pos', 'legend_orient', 'legend_fontsize', 'plot_mode', 'grid_show', 'marker'):
@@ -1802,6 +1880,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.subplot_yaxis_settings = new_subplot_yaxis_settings
             self.subplot_config = new_subplot_config
 
+            self.figure_title = root.findtext('figure_title', default='')
+            self.print_step = self._parse_print_step(root.get('print_step', '1'))
             if self._current_theme == 'dark':
                 self._reload_series_colors()
             self.update_plot()
@@ -1821,7 +1901,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def merge_file(self):
         """Open additional files and append their series to the existing plot session."""
-        file_filter = "All supported files (*.csv *.smv *.blf *.trc *.asc *.dbc *.mf4 *.mf4z *.feather);;CSV files (*.csv *.smv);;MF4 files (*.mf4 *.mf4z);;Feather files (*.feather);;CAN files (*.blf *.trc *.asc *.dbc);;All files (*)"
+        file_filter = "All supported files (*.csv *.smv *.blf *.trc *.asc *.dbc *.mf4 *.mf4z *.feather *.h5 *.hdf5);;CSV files (*.csv *.smv);;MF4 files (*.mf4 *.mf4z);;Feather files (*.feather);;HDF5 files (*.h5 *.hdf5);;CAN files (*.blf *.trc *.asc *.dbc);;All files (*)"
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(self, 'Merge Files', '', file_filter)
         if not paths:
             return
@@ -1832,13 +1912,22 @@ class MainWindow(QtWidgets.QMainWindow):
         csv_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.csv', '.smv')]
         mf4_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.mf4', '.mf4z') and p not in blf_files]
         feather_files = [p for p in paths if os.path.splitext(p)[1].lower() == '.feather']
+        hdf5_files = [p for p in paths if os.path.splitext(p)[1].lower() in ('.h5', '.hdf5')]
+
+        if self.series_list and self._x_col_name == 'Sample index' and (csv_files or blf_files or mf4_files or feather_files):
+            QtWidgets.QMessageBox.warning(
+                self, 'Incompatible axes',
+                'Cannot merge other file formats into sample-index waveforms. Open those files separately.',
+            )
+            return
 
         if blf_files and not dbc_files:
             dbc_files = self._select_dbc_files(blf_files[0])
             if not dbc_files:
                 return
 
-        self._enable_merged_mode()
+        if csv_files or blf_files or mf4_files or feather_files:
+            self._enable_merged_mode()
 
         for path in csv_files:
             basename = os.path.basename(path)
@@ -1856,6 +1945,12 @@ class MainWindow(QtWidgets.QMainWindow):
         for path in feather_files:
             basename = os.path.basename(path)
             self._merge_load_feather(path, basename)
+
+        for path in hdf5_files:
+            self._merge_load_hdf5(path, os.path.basename(path))
+
+        if not self._loaded_files or self._loaded_files[-1] is previous_file:
+            return
 
         if self.series_list:
             file_names = [f['name'] for f in self._loaded_files]
@@ -2178,6 +2273,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # Clear existing series and subplots
         self.series_list.clear()
         self.subplot_series.clear()
+        self.figure_title = ''
         self.subplot_series_props.clear()
         self.subplot_axes_labels.clear()
         self.subplot_yaxis_settings.clear()
@@ -2290,6 +2386,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # Clear existing series and subplots
         self.series_list.clear()
         self.subplot_series.clear()
+        self.figure_title = ''
         self.subplot_series_props.clear()
         self.subplot_axes_labels.clear()
         self.subplot_yaxis_settings.clear()
@@ -2319,55 +2416,97 @@ class MainWindow(QtWidgets.QMainWindow):
             self.show_series_selector()
         self._home_autoscale()
 
-    def _load_mf4(self, path):
-        """Load an MF4 file using a worker process with live progress."""
-        queue = multiprocessing.Queue()
-        proc = multiprocessing.Process(target=mf4_load_worker, args=(path, queue))
+    def _load_hdf5(self, path):
+        return self._load_measurement(path, hdf5_load_worker)
 
+    def _merge_load_hdf5(self, path, prefix):
+        return self._merge_load_measurement(path, prefix, hdf5_load_worker)
+
+    def _load_mf4(self, path):
+        return self._load_measurement(path, mf4_load_worker)
+
+    def _merge_load_mf4(self, path, prefix):
+        return self._merge_load_measurement(path, prefix, mf4_load_worker)
+
+    def _show_import_warnings(self, path, warnings, *, append=False):
+        """Keep automatic import notices visible without requiring confirmation."""
+        if not append:
+            self._import_notices = {}
+        elif not hasattr(self, '_import_notices'):
+            self._import_notices = {}
+        if warnings:
+            self._import_notices[path] = warnings
+        if self._import_notices:
+            message = ' '.join(f'{os.path.basename(source)}: ' + ' '.join(notices)
+                               for source, notices in self._import_notices.items())
+            self.statusBar().showMessage(message)
+            self.statusBar().setToolTip(message)
+        else:
+            self.statusBar().clearMessage()
+            self.statusBar().setToolTip('')
+
+    def _read_measurement_file(self, path, worker):
+        """Run a measurement reader without mutating the current plot session."""
+        queue = multiprocessing.Queue()
+        proc = multiprocessing.Process(target=worker, args=(path, queue))
         progress = QtWidgets.QProgressDialog(f'Loading {os.path.basename(path)}...', None, 0, 100, self)
         progress.setWindowTitle('Loading')
         progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
         progress.setMinimumDuration(0)
         progress.setValue(0)
-
         result_data = {}
 
         def poll():
-            try:
-                while not queue.empty():
+            while True:
+                try:
                     msg = queue.get_nowait()
-                    if msg[0] == 'progress':
-                        pct = msg[1]
-                        label = msg[2] if len(msg) > 2 else ''
-                        if pct >= 0:
-                            progress.setValue(pct)
-                        if label:
-                            progress.setLabelText(label)
-                    elif msg[0] == 'can_samples':
-                        result_data['can_samples'] = msg[1]
-                    elif msg[0] == 'result':
-                        result_data['data'] = msg[1]
-                        progress.setValue(100)
-                        progress.close()
-                    elif msg[0] == 'error':
-                        result_data['error'] = msg[1]
-                        progress.close()
-            except Exception:
-                pass
+                except queue_module.Empty:
+                    break
+                if msg[0] == 'progress':
+                    if msg[1] >= 0:
+                        progress.setValue(msg[1])
+                    if len(msg) > 2:
+                        progress.setLabelText(msg[2])
+                elif msg[0] in ('can_samples', 'warnings'):
+                    result_data[msg[0]] = msg[1]
+                elif msg[0] == 'result':
+                    result_data['data'] = msg[1]
+                    progress.setValue(100)
+                    progress.close()
+                elif msg[0] == 'error':
+                    result_data['error'] = msg[1]
+                    progress.close()
+            if proc.exitcode is not None and 'data' not in result_data and 'error' not in result_data:
+                result_data['error'] = f'File reader exited without a result (code {proc.exitcode}).'
+                progress.close()
 
         timer = QtCore.QTimer(progress)
         timer.timeout.connect(poll)
         timer.start(50)
-        proc.start()
-        progress.exec()
-        timer.stop()
-        proc.join(timeout=10)
+        try:
+            proc.start()
+            progress.exec()
+        except Exception as exc:
+            result_data['error'] = str(exc)
+        finally:
+            timer.stop()
+            if proc.pid is not None:
+                proc.join(timeout=1)
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join()
+            queue.close()
 
         if 'error' in result_data:
             QtWidgets.QMessageBox.warning(self, 'Error', result_data['error'])
-            return
-        if 'data' not in result_data:
-            return
+            return None
+        return result_data if 'data' in result_data else None
+
+    def _load_measurement(self, path, worker):
+        """Load measurement channels through the shared worker protocol."""
+        result_data = self._read_measurement_file(path, worker)
+        if result_data is None:
+            return False
 
         x_col, all_columns = result_data['data']
         x_array = all_columns[x_col]
@@ -2381,6 +2520,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # Clear existing series and subplots
         self.series_list.clear()
         self.subplot_series.clear()
+        self.figure_title = ''
         self.subplot_series_props.clear()
         self.subplot_axes_labels.clear()
         self.subplot_yaxis_settings.clear()
@@ -2407,58 +2547,24 @@ class MainWindow(QtWidgets.QMainWindow):
         if not loaded:
             self.show_series_selector()
         self._home_autoscale()
+        self._show_import_warnings(path, result_data.get('warnings', []))
+        return True
 
-    def _merge_load_mf4(self, path, prefix):
-        """Load an MF4 file and append its series (prefixed) to the existing series_list."""
-        queue = multiprocessing.Queue()
-        proc = multiprocessing.Process(target=mf4_load_worker, args=(path, queue))
-
-        progress = QtWidgets.QProgressDialog(f'Loading {os.path.basename(path)}...', None, 0, 100, self)
-        progress.setWindowTitle('Loading')
-        progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
-        progress.setMinimumDuration(0)
-        progress.setValue(0)
-
-        result_data = {}
-
-        def poll():
-            try:
-                while not queue.empty():
-                    msg = queue.get_nowait()
-                    if msg[0] == 'progress':
-                        pct = msg[1]
-                        label = msg[2] if len(msg) > 2 else ''
-                        if pct >= 0:
-                            progress.setValue(pct)
-                        if label:
-                            progress.setLabelText(label)
-                    elif msg[0] == 'can_samples':
-                        result_data['can_samples'] = msg[1]
-                    elif msg[0] == 'result':
-                        result_data['data'] = msg[1]
-                        progress.setValue(100)
-                        progress.close()
-                    elif msg[0] == 'error':
-                        result_data['error'] = msg[1]
-                        progress.close()
-            except Exception:
-                pass
-
-        timer = QtCore.QTimer(progress)
-        timer.timeout.connect(poll)
-        timer.start(50)
-        proc.start()
-        progress.exec()
-        timer.stop()
-        proc.join(timeout=10)
-
-        if 'error' in result_data:
-            QtWidgets.QMessageBox.warning(self, 'Error', result_data['error'])
-            return
-        if 'data' not in result_data:
-            return
+    def _merge_load_measurement(self, path, prefix, worker):
+        """Read measurement channels before changing the existing merged session."""
+        result_data = self._read_measurement_file(path, worker)
+        if result_data is None:
+            return False
 
         x_col, all_columns = result_data['data']
+        if self.series_list:
+            if (x_col == 'Sample index') != (self._x_col_name == 'Sample index'):
+                QtWidgets.QMessageBox.warning(
+                    self, 'Incompatible axes',
+                    'Cannot merge sample-index waveforms with other axes. Open this file separately.',
+                )
+                return False
+        self._enable_merged_mode()
         x_array = all_columns[x_col]
 
         if len(self.series_list) == 0:
@@ -2475,6 +2581,8 @@ class MainWindow(QtWidgets.QMainWindow):
             file_entry['series_indices'].append(idx)
         self._set_can_samples(file_entry, result_data.get('can_samples', {}), x_array, prefix=f'{prefix}: ')
         self._loaded_files.append(file_entry)
+        self._show_import_warnings(path, result_data.get('warnings', []), append=True)
+        return True
 
     def _load_feather(self, path):
         """Load a Feather file using a worker process with live progress."""
@@ -2536,6 +2644,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # Clear existing series and subplots
         self.series_list.clear()
         self.subplot_series.clear()
+        self.figure_title = ''
         self.subplot_series_props.clear()
         self.subplot_axes_labels.clear()
         self.subplot_yaxis_settings.clear()
@@ -3531,6 +3640,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 axis_obj = axis_map[y_id]
                 axis_title = f'Y{y_id}'
                 axis_submenu = y_axes_menu.addMenu(axis_title)
+                title_action = axis_submenu.addAction('Edit Y-axis title')
+                title_action.triggered.connect(
+                    lambda checked=False, yaxis_id=y_id: self._edit_yaxis_title(ax_index, yaxis_id))
 
                 fit_visible_action = QtGui.QAction('Fit visible X window', self)
                 def make_fit_visible_handler(target_axis, primary_axis):
@@ -3635,13 +3747,13 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(
         prog='toucan-plot',
-        description='TouCAN-Plot — Interactive plotting tool for CSV, SMV, and CAN log (BLF/TRC/ASC) files.',
+        description='TouCAN-Plot — Interactive plotting tool for CSV, SMV, HDF5, and CAN log (BLF/TRC/ASC) files.',
         epilog='BLF, TRC, ASC, and raw CAN MF4 files require at least one DBC file for signal decoding.\n'
                'Example: toucan-plot log.blf signals.dbc',
     )
     parser.add_argument(
         'files', nargs='*', metavar='FILE',
-        help='Data files to open on startup.\nCSV and SMV files are loaded directly.\n'
+        help='Data files to open on startup.\nCSV, SMV, and HDF5 files are loaded directly.\n'
              'BLF, TRC, ASC, and raw CAN MF4 files prompt for DBC files if none are provided.',
     )
     args = parser.parse_args()
